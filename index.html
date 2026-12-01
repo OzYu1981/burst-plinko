@@ -1,0 +1,916 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<!--
+  ============================================================
+  BurstGame Plinko 正式版 v1
+  ------------------------------------------------------------
+  基底：Plinko Game V3（純物理版，無任何落點引導干涉）
+  目標：套上黑暗風美術設計圖（男孩角色 + 紅色閃電 + 蠟燭釘子）
+
+  檔案說明：
+  - 本檔            → 正式版入口（版面配置 + 樣式）
+  - engine.js       → 物理引擎（三版共用，請勿為正式版單獨修改）
+  - tables.js       → 倍率表 / RTP 權重（共用）
+  - ui.js           → UI 邏輯（共用）
+  - v1-official.js  → ★ 正式版專屬功能（素材載入、6x特效、BUY拔釘、待機/遊戲中狀態）
+  - assets/         → 美術素材資料夾（PNG 去背圖放這裡，檔名見 assets/素材清單.txt）
+
+  遊戲規格（2026-06-11 與企劃確認）：
+  1. 落球位置滑桿 = 玩家選擇投球起點（不影響物理公平性）
+  2. 中央 6x 星星格：開口較窄、落入時星星閃亮 + 畫面震動 + 背景怪物紅光
+  3. BUY = 購買 Bonus：隨機拔除 5 顆釘子，持續 10 顆球，期間所有倍率 x10
+  4. 雙狀態畫面：待機（簡易線框風 + Play鈕）⇄ 遊戲中（完整美術）
+  ============================================================
+-->
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
+<title>BurstGame Plinko 正式版 v1</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<!-- 字體：Orbitron/Gaegu=介面沿用；Exo 2=得分區倍率數字；Cinzel=中央 6x 大字（金色襯線體） -->
+<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Gaegu:wght@400;700&family=Exo+2:wght@400;600&family=Cinzel:wght@700;900&display=swap" rel="stylesheet">
+<style>
+  *{ box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body{ margin:0;padding:0;height:100%;overflow:hidden;background:#000; }
+  body{ font-family:'Gaegu',system-ui,sans-serif; color:#f0c890; }
+
+  #stage{ position:fixed;inset:0;overflow:hidden; }
+  #device{
+    position:absolute;top:50%;left:50%;transform-origin:center center;
+    /* 正式版v1：540x960 = 1080x1920 的 9:16 直式比例（素材以 1080x1920 輸出，程式自動縮放） */
+    width:540px;height:960px;overflow:hidden;
+    background:#0a0506;border-radius:42px;
+    border:2.5px solid #2a1008;
+    box-shadow:0 0 40px rgba(232,99,10,0.18), 0 18px 40px rgba(0,0,0,0.7);
+  }
+  #device.shake{ animation:sh .42s; }
+  /* 震動改版（2026-06-12 企劃指定）：不用左右搖晃，改成「上下頓擊＋微縮放」的衝擊感 */
+  @keyframes sh{
+    15%{ transform:translate(-50%,-50%) translateY(7px) scale(1.006) }
+    35%{ transform:translate(-50%,-50%) translateY(-5px) }
+    55%{ transform:translate(-50%,-50%) translateY(3px) scale(1.003) }
+    75%{ transform:translate(-50%,-50%) translateY(-2px) }
+  }
+
+  #board{ position:absolute;top:0;left:0;z-index:1; }
+
+  /* 地底循環影片：鋪滿整個 device（9:16），墊在最底層（其他地底元素/釘陣畫布都在它之上） */
+  /* filter brightness：把影片壓暗，避免太亮蓋過前景遊戲區與 UI（數字越小越暗） */
+  #bgVideo, #bgVideoB{
+    position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:0;display:none;pointer-events:none;
+    filter:brightness(0.5);
+  }
+  /* B（爆發版）預設透明墊著，輪到時 JS 調到不透明 */
+  #bgVideoB{ opacity:0; }
+
+  /* ---- 場景壓暗層（蓋在地底背景/土層/怪物上，讓前景UI跳出來；不影響釘子、球、按鈕、角色） ---- */
+  #sceneDim{
+    position:absolute;inset:0;z-index:0;display:none;pointer-events:none;
+    /* 整體壓暗 22% + 四周暗角 */
+    background:
+      radial-gradient(ellipse 75% 60% at center 55%, transparent 40%, rgba(0,0,0,0.35) 100%),
+      rgba(0,0,0,0.22);
+  }
+
+  /* ---- 前景土層（坑口斷層，分隔地面小鎮與地底世界） ---- */
+  #ledgeImg{
+    position:absolute;left:50%;transform:translateX(-50%);
+    /* top 越小土層越高；寬度比畫面寬一點讓左右自然出血；height 壓扁讓岩層變薄不擋釘子 */
+    top:100px;width:620px;height:240px;z-index:0;display:none;pointer-events:none;
+    /* 原圖亮度 + 偏紅（細修：企劃指定亮度 1） */
+    filter:brightness(1) saturate(1.25) hue-rotate(-6deg);
+    /* 上緣 10% 淡入（蓋掉去背殘留的白邊）、下緣 66%→94% 淡出（根鬚融入地底） */
+    -webkit-mask-image:linear-gradient(to bottom, transparent 0, #000 10%, #000 66%, transparent 94%);
+    mask-image:linear-gradient(to bottom, transparent 0, #000 10%, #000 66%, transparent 94%);
+  }
+
+  /* ---- 怪物接地紅光（墊在怪物身體下方，消除「浮空感」） ---- */
+  #monsterGlow{
+    /* 坑底紅光：貼著畫面最底部、由下往上冒（光源錨在底邊，自然沒有框線問題） */
+    position:absolute;left:0;right:0;bottom:0;height:300px;
+    z-index:0;display:none;pointer-events:none;
+    background:radial-gradient(ellipse 62% 100% at center 100%,
+      rgba(255,75,15,0.34) 0%,
+      rgba(210,40,8,0.16) 42%,
+      transparent 74%);
+    filter:blur(8px);
+  }
+
+  /* ---- 怪物圖層（獨立圖層，在背景之上、釘陣畫布之下；可單獨做動態） ---- */
+  #monsterImg{
+    position:absolute;left:50%;transform:translateX(-50%);
+    /* 細修：放大到 600（企劃指定再大一點）、身體蹲在 6x 星星正上方、腳爪接近坑底紅光 */
+    top:470px;width:600px;z-index:0;display:none;pointer-events:none;
+    /* 微微的紅色光暈，讓怪物跟地底背景融合 */
+    filter:drop-shadow(0 0 18px rgba(220,40,10,0.35));
+    /* 下緣漸層淡出：消除去背圖下半部的硬邊剪影，讓腳部融進底部紅光 */
+    -webkit-mask-image:linear-gradient(to bottom, #000 72%, transparent 96%);
+    mask-image:linear-gradient(to bottom, #000 72%, transparent 96%);
+    opacity:0.92;
+  }
+
+  /* ---- character art area ---- */
+  #charArea{
+    position:absolute;top:0;left:0;right:0;height:60px;z-index:0;overflow:hidden;pointer-events:auto;
+  }
+  #charSlot{
+    width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    background:transparent;
+    cursor:pointer;user-select:none;
+  }
+  #charSlot .hint{ font-family:'Gaegu';font-size:15px;color:transparent;text-align:center;line-height:1.5;pointer-events:none; }
+  /* ---- 角色區雙層結構（背景層 + 人物層，各自可調、可做動態） ---- */
+  /* 背景層：閃電雲層街景（assets/char_bg.png）。object-position 第二個值越小＝越能看到圖片頂部的雲 */
+  /* 優化版：角色循環動畫影片（取代 charBg+charImg 雙層圖） */
+  /* 角色待機影片：A(charVideo)無閃電、B(charVideoB)有閃電，兩支疊在一起，由 JS 切換誰在上層顯示 */
+  #charVideo, #charVideoB{
+    position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 30%;display:none;
+    -webkit-mask-image:linear-gradient(to bottom, #000 80%, transparent 100%);
+    mask-image:linear-gradient(to bottom, #000 80%, transparent 100%);
+  }
+  /* B（閃電版）預設透明墊在下層；輪到它時 JS 把它調到上層不透明 */
+  #charVideoB{ opacity:0;z-index:0; }
+  #charVideo{ z-index:0; }
+  #charBg{
+    position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 8%;display:none;
+    /* 淡出從 80% 開始：下緣交給土層接手，不互相蓋掉 */
+    -webkit-mask-image:linear-gradient(to bottom, #000 80%, transparent 100%);
+    mask-image:linear-gradient(to bottom, #000 80%, transparent 100%);
+  }
+  /* 人物層：去背男孩（assets/char_boy.png）。object-position 數字越大＝人物在窗口裡越往上 */
+  #charImg{
+    position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 42%;display:none;
+    -webkit-mask-image:linear-gradient(to bottom, #000 78%, transparent 100%);
+    mask-image:linear-gradient(to bottom, #000 78%, transparent 100%);
+  }
+
+  /* ---- neon stat boxes ---- */
+  .stat-neon{
+    position:absolute;top:42px;z-index:22;   /* 下移，讓出最頂給跑馬燈公告 */
+    background:rgba(0,0,0,0.78);border-radius:8px;padding:5px 12px;
+    border-style:solid;border-width:1.5px;
+  }
+
+  /* ===== 頂部跑馬燈公告 BAR（全站中獎滾動）===== */
+  #marquee{
+    position:absolute;top:0;left:0;right:0;height:30px;z-index:26;overflow:hidden;
+    background:linear-gradient(180deg, rgba(20,8,6,0.92), rgba(8,3,4,0.88));
+    border-bottom:1.5px solid rgba(232,99,10,0.45);
+    box-shadow:0 2px 10px rgba(0,0,0,0.5);
+    display:flex;align-items:center;
+  }
+  #marquee .mqTrack{
+    display:inline-flex;align-items:center;white-space:nowrap;
+    will-change:transform;animation:mqScroll 64s linear infinite;
+  }
+  #marquee .mqItem{
+    display:inline-flex;align-items:center;gap:6px;padding:0 26px;
+    font-family:'Gaegu',sans-serif;font-size:14px;color:#f0c890;
+  }
+  #marquee .mqItem .mqName{ color:#ffd24a;font-weight:700; }
+  #marquee .mqItem .mqGame{ color:#6fcfe0; }
+  #marquee .mqItem .mqAmt{ color:#ff9a3c;font-weight:700; }
+  #marquee .mqItem .mqDot{ color:rgba(232,99,10,0.6); }
+  @keyframes mqScroll{ from{ transform:translateX(0); } to{ transform:translateX(-50%); } }
+
+  /* ===== 大獎彈出公告（發球區位置）===== */
+  /* 大獎彈窗：純文字無外框（不遮擋遊玩畫面），靠強光暈讓字在背景上清楚 */
+  /* 大獎彈窗：純文字無外框、位置在分隔線、縮小 */
+  #bigWin{
+    position:absolute;left:50%;top:228px;transform:translateX(-50%) translateY(-5px) scale(.85);
+    z-index:40;max-width:92%;text-align:center;pointer-events:none;
+    opacity:0;transition:opacity .3s, transform .35s cubic-bezier(.3,1.5,.5,1);
+  }
+  #bigWin.show{ opacity:1;transform:translateX(-50%) translateY(0) scale(1); }
+  #bigWin .bwTop{ font-family:'Orbitron',sans-serif;font-weight:700;font-size:10px;letter-spacing:2.5px;color:#ffd24a;margin-bottom:2px;text-shadow:0 0 9px rgba(255,140,20,0.95),0 2px 4px #000; }
+  #bigWin .bwMain{ font-family:'Gaegu',sans-serif;font-size:15px;color:#fff4d4;line-height:1.25;white-space:nowrap;text-shadow:0 0 11px rgba(255,120,20,0.9),0 2px 5px #000; }
+  #bigWin .bwMain b{ color:#ffd24a; }
+  #bigWin .bwMain .bwAmt{ font-family:'Orbitron',sans-serif;font-weight:900;font-size:19px;color:#ffb030;text-shadow:0 0 14px rgba(255,150,20,1),0 0 6px rgba(255,90,0,0.9),0 2px 5px #000; }
+  .stat-neon.orange{ left:12px;border-color:#e8630a;box-shadow:0 0 12px rgba(232,99,10,0.4),inset 0 0 8px rgba(232,99,10,0.06); }
+  .stat-neon.cyan{   right:12px;border-color:#00b4d8;box-shadow:0 0 12px rgba(0,180,216,0.4),inset 0 0 8px rgba(0,180,216,0.06); }
+  .stat-neon .sk{ display:block;font-family:'Orbitron';font-size:9px;letter-spacing:2.5px;line-height:1; }
+  .stat-neon.orange .sk{ color:#e8630a; }
+  .stat-neon.cyan   .sk{ color:#00b4d8; }
+  .stat-neon .sv{ display:block;font-family:'Orbitron';font-weight:700;font-size:20px;line-height:1.2; }
+  .stat-neon.orange .sv{ color:#ff6820; }
+  .stat-neon.cyan   .sv{ color:#00c8e8; }
+
+  /* ---- history rail（右側歷史倍率列，位置在釘陣區右上、角色區下方） ---- */
+  /* 歷史紀錄列（2026-06-19：放大1.5倍、顯示8筆） */
+  .hrail{ position:absolute;right:10px;top:248px;z-index:18;display:flex;flex-direction:column;gap:17px;align-items:flex-end; }
+  .hchip{
+    border:1.6px solid rgba(200,120,0,0.6);background:rgba(0,0,0,0.82);
+    color:#e8a040;border-radius:11px 5px 11px 5px;padding:5px 15px;
+    font-weight:700;font-size:18px;box-shadow:0 0 7px rgba(232,99,10,0.2);
+  }
+  .hchip.win{ color:#00c8d8;border-color:rgba(0,180,200,0.55); }
+  .hchip.loss{ color:#e85010;border-color:rgba(220,60,0,0.55); }
+  .hchip.bz{ border-color:#e8b040;color:#ffd040; }
+  .hrail .more{
+    font-family:'Gaegu';font-weight:700;font-size:15px;color:rgba(232,99,10,0.7);
+    border:1.4px solid rgba(232,99,10,0.35);border-radius:14px;padding:3px 11px;cursor:pointer;
+  }
+
+  /* ---- toast ---- */
+  .toast{
+    position:absolute;left:50%;top:58px;transform:translateX(-50%) translateY(-8px);z-index:28;
+    background:rgba(0,0,0,0.88);border:1.5px solid #e8630a;border-radius:30px;
+    padding:6px 18px;font-weight:700;font-size:18px;
+    box-shadow:0 0 16px rgba(232,99,10,0.4);opacity:0;pointer-events:none;transition:.18s;
+  }
+  .toast.show{ opacity:1;transform:translateX(-50%) translateY(0); }
+  .toast.good{ color:#00c8d8;border-color:#00b4d8; }
+  .toast.bad{ color:#e85010; }
+  .toast.bonus{ border-color:#e8b040;color:#ffd040; }
+  .toast b{ font-size:22px; }
+
+  /* ---- result popup (upper-left, position-adjustable) ---- */
+  #resultPopup{
+    position:absolute;z-index:26;
+    background:rgba(0,0,0,0.88);border:1.5px solid #e8630a;border-radius:24px;
+    padding:6px 16px;font-family:'Orbitron',sans-serif;font-weight:700;font-size:16px;
+    color:#ff8030;letter-spacing:1px;box-shadow:0 0 18px rgba(232,99,10,0.5);
+    opacity:0;pointer-events:none;transform:scale(0.65) translateY(8px);
+    transition:transform .22s cubic-bezier(.4,1.6,.5,1),opacity .22s;white-space:nowrap;
+  }
+  #resultPopup.show{ opacity:1;transform:scale(1) translateY(0); }
+  #resultPopup.win{ color:#00c8d8;border-color:#00b4d8;box-shadow:0 0 18px rgba(0,180,216,0.5); }
+  #resultPopup.loss{ color:#ff5020;border-color:#cc3010;box-shadow:0 0 18px rgba(220,60,20,0.5); }
+  #resultPopup.bonus{ color:#ffd040;border-color:#e8b040;box-shadow:0 0 18px rgba(232,176,64,0.6); }
+
+  /* ---- bonus stack bar (K) ---- */
+  #bonusBar{
+    position:absolute;left:50%;top:96px;transform:translateX(-50%);z-index:27;
+    width:200px;display:none;text-align:center;
+  }
+  #bonusStackLabel{
+    font-family:'Orbitron',sans-serif;font-weight:700;font-size:12px;letter-spacing:1px;
+    color:#ffd040;text-shadow:0 0 8px rgba(232,176,64,0.6);margin-bottom:3px;
+  }
+  #bonusBarTrack{
+    height:8px;border:1.5px solid rgba(232,176,64,0.6);border-radius:8px;
+    background:rgba(0,0,0,0.5);overflow:hidden;
+  }
+  #bonusFill{
+    height:100%;width:0;border-radius:8px;
+    background:linear-gradient(90deg,#e88010,#ffd040);
+    box-shadow:0 0 10px rgba(255,200,60,0.8);transition:width .3s;
+  }
+
+  /* ---- gear ---- */
+  .gear{
+    /* 回首頁鈕：調成跟右邊 BUY 鈕一樣大小（56x46 圓角方框），左右對稱 */
+    position:absolute;left:16px;z-index:22;width:56px;height:46px;border-radius:16px;
+    background:rgba(0,0,0,0.85);border:1.5px solid #e8630a;
+    display:grid;place-items:center;font-size:20px;color:#e8630a;
+    box-shadow:0 0 12px rgba(232,99,10,0.3);cursor:pointer;
+  }
+
+  /* ---- FAB / Stop ---- */
+  .fab{
+    position:absolute;left:50%;transform:translateX(-50%);z-index:22;
+    width:72px;height:72px;border-radius:50%;
+    background:radial-gradient(circle at 38% 32%,#e85010,#7a0808);
+    border:2px solid rgba(255,90,20,0.55);
+    box-shadow:0 0 24px rgba(230,50,10,0.55),inset 0 0 10px rgba(0,0,0,0.4);
+    display:grid;place-items:center;font-size:28px;color:#fff;cursor:pointer;
+  }
+  .fab.auto{ background:radial-gradient(circle at 38% 32%,#10a8e8,#083870); }
+  .fab:active{ transform:translateX(-50%) scale(.93); }
+
+  .stopBtn{
+    position:absolute;right:64px;z-index:22;width:46px;height:46px;border-radius:14px;
+    background:radial-gradient(circle at 38% 32%,#ff6020,#c02000);
+    border:none;box-shadow:0 0 20px rgba(255,80,0,0.6);
+    display:none;place-items:center;font-size:18px;color:#fff;cursor:pointer;
+  }
+
+  /* ---- BUY bonus (re-enabled in V2) ---- */
+  .bonusBtn{
+    position:absolute;right:12px;z-index:22;width:56px;height:46px;border-radius:16px;
+    background:rgba(16,8,0,0.9);border:2px solid #c89020;
+    box-shadow:0 0 12px rgba(200,144,0,0.3);
+    display:grid;place-items:center;font-family:'Orbitron';font-weight:700;font-size:12px;
+    color:#e8b040;cursor:pointer;letter-spacing:1px;
+  }
+
+  /* ---- drop bar ----
+     正式版v1（2026-06-12 企劃定案）：移除「落球位置」滑桿與解鎖機制，
+     落點變化改由念力漩渦的隨機漂移決定。display:none !important 永久隱藏。 */
+  .dropbar{
+    display:none !important;
+    position:absolute;left:18px;right:18px;z-index:21;flex-direction:column;gap:3px;
+    background:rgba(0,0,0,0.72);border:1px solid rgba(232,99,10,0.32);
+    border-radius:10px;padding:7px 14px 9px;
+  }
+  .dropbar .dl{
+    font-family:'Gaegu';font-size:15px;color:rgba(232,99,10,0.82);
+    text-align:center;letter-spacing:3px;
+  }
+  #dropPos{ width:100%;height:22px;accent-color:#ff6020;cursor:pointer; }
+
+  /* ---- 遊戲選項設置：底部觸發列 + 置中霓虹彈窗（2026-06-19 改版）---- */
+  .drawer{    /* 底部觸發列（固定在最底，不再上滑展開） */
+    /* z-index 提到遮罩(#optScrim 61)之上，避免遮罩蓋住置中選單 */
+    position:absolute;left:0;right:0;bottom:0;z-index:62;
+    background:rgba(8,4,5,0.92);border-top:1.5px solid rgba(232,99,10,0.3);
+    border-radius:22px 22px 0 0;box-shadow:0 -4px 0 rgba(0,0,0,0.5);
+    padding:11px 14px 13px;
+  }
+  .drawer .grab{ display:none; }
+  .drawer .peek{    /* 觸發鈕文字「遊戲選項設置」 */
+    text-align:center;font-family:'Orbitron',sans-serif;font-weight:700;font-size:13px;
+    color:#e8a040;cursor:pointer;letter-spacing:3px;
+  }
+  /* .body 變成置中霓虹彈窗（仿 BALANCE/BET 霓虹外框風）*/
+  .drawer .body{
+    display:none;flex-direction:column;gap:11px;
+    position:fixed;left:50%;top:50%;transform:translate(-50%,-50%) scale(.9);
+    width:90%;max-width:430px;max-height:80vh;overflow-y:auto;z-index:62;
+    /* 簡潔暗黑風：半透明深色 + 模糊（透出後面遊戲）+ 紅色發光外框（2026-06-19） */
+    background:rgba(12,11,13,0.4);
+    backdrop-filter:blur(16px) saturate(1.05);
+    -webkit-backdrop-filter:blur(16px) saturate(1.05);
+    border:1.5px solid rgba(255,55,28,0.75);border-radius:14px;
+    box-shadow:0 0 26px rgba(255,45,15,0.5),0 0 60px rgba(255,40,10,0.22),0 16px 46px rgba(0,0,0,0.55);
+    padding:52px 18px 20px;       /* 上方留給標題列 */
+    opacity:0;transition:opacity .18s,transform .18s cubic-bezier(.4,1.5,.5,1);
+  }
+  .drawer.open .body{ display:flex;opacity:1;transform:translate(-50%,-50%) scale(1); }
+  /* 彈窗標題列（霓虹底） */
+  .optHeader{
+    position:absolute;top:0;left:0;right:0;display:flex;align-items:center;justify-content:space-between;
+    padding:14px 16px;border-bottom:1px solid rgba(255,255,255,0.08);
+    background:transparent;border-radius:14px 14px 0 0;
+  }
+  .optHeader .optTitle{ font-family:'Orbitron',sans-serif;font-weight:700;font-size:13px;letter-spacing:3px;color:#f2f2f4; }
+  .optHeader .optX{ font-family:'Orbitron',sans-serif;font-size:19px;line-height:1;color:rgba(255,255,255,0.45);cursor:pointer;padding:0 4px;transition:.15s; }
+  .optHeader .optX:hover{ color:#fff; }
+  .optHeader .optX:active{ transform:scale(.88); }
+  /* 彈窗遮罩 */
+  #optScrim{ position:fixed;inset:0;z-index:61;background:rgba(0,0,0,0.28);opacity:0;pointer-events:none;transition:opacity .2s; }
+  #optScrim.on{ opacity:1;pointer-events:auto; }
+
+  /* ── 選單內控制元件：簡潔俐落暗黑風（深色底、平整橘色實底選取態、無漸層發光）── */
+  .chipRow{ display:flex;gap:6px;flex-wrap:wrap; }
+  .achip{ padding:5px 11px;border:1px solid rgba(255,255,255,0.14);border-radius:18px;
+          font-family:'Gaegu';font-size:12px;color:rgba(255,255,255,0.55);cursor:pointer;transition:.12s; }
+  .achip.sel{ background:#e8630a;border-color:#e8630a;color:#fff; }
+  .achip:hover{ border-color:rgba(255,255,255,0.4); }
+  .seg{
+    display:flex;border:1px solid rgba(255,255,255,0.1);border-radius:10px;overflow:hidden;
+    background:rgba(255,255,255,0.03);
+  }
+  .seg div{
+    flex:1;text-align:center;font-weight:700;font-size:13px;color:rgba(255,255,255,0.5);
+    padding:9px 2px;border-right:1px solid rgba(255,255,255,0.07);cursor:pointer;transition:.12s;
+  }
+  .seg div:last-child{ border-right:none; }
+  .seg div.sel{ background:#e8630a;color:#fff; }
+
+  .field{ display:flex;align-items:center;gap:9px; }
+  .field .lab{ font-family:'Gaegu';font-size:17px;color:rgba(255,255,255,0.7);width:46px; }
+
+  select{
+    font-family:'Gaegu';font-weight:700;font-size:14px;color:#f2f2f4;
+    border:1px solid rgba(255,255,255,0.12);border-radius:10px;padding:8px 8px;
+    background:rgba(255,255,255,0.04);flex:1;
+    color-scheme:dark;   /* 讓瀏覽器用深色渲染原生下拉清單（取代白底） */
+  }
+  select option{ background:#16131a;color:#f2f2f4; }   /* 下拉選項深色底 */
+  .stepper{
+    display:flex;align-items:center;border:1px solid rgba(255,255,255,0.12);
+    border-radius:10px;overflow:hidden;background:rgba(255,255,255,0.03);flex:1;
+  }
+  .stepper .b{
+    width:40px;text-align:center;font-weight:700;font-size:20px;padding:8px 0;
+    cursor:pointer;user-select:none;color:#e8630a;transition:.12s;
+  }
+  .stepper .b:hover{ background:rgba(255,255,255,0.06); }
+  .stepper .b:first-child{ border-right:1px solid rgba(255,255,255,0.1); }
+  .stepper .b:last-child{ border-left:1px solid rgba(255,255,255,0.1); }
+  .stepper .val{ flex:1;text-align:center;font-weight:700;font-size:16px;color:#f2f2f4; }
+  .stepper .val small{ display:block;font-weight:400;font-size:10px;color:rgba(255,255,255,0.4); }
+  .buyRow .btn-buy-full,#optBackGame{
+    flex:1;padding:11px;font-size:13px;font-family:'Orbitron';font-weight:700;letter-spacing:1px;
+    background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.16);border-radius:10px;
+    color:rgba(255,255,255,0.82);box-shadow:none;cursor:pointer;text-align:center;transition:.12s;
+  }
+  #optBackGame:hover{ border-color:rgba(232,99,10,0.7);color:#fff; }
+
+  /* ---- params window ---- */
+  .paramWin{
+    position:absolute;top:64px;left:16px;right:16px;z-index:45;
+    background:rgba(8,4,5,0.82);border:1.5px solid rgba(232,99,10,0.45);
+    border-radius:14px;box-shadow:0 6px 30px rgba(0,0,0,0.6);
+    backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);
+    transform:scale(.9);opacity:0;pointer-events:none;transform-origin:18px 64px;
+    transition:.16s;max-height:660px;overflow:hidden;display:flex;flex-direction:column;
+  }
+  .paramWin.open{ transform:scale(1);opacity:1;pointer-events:auto; }
+  .paramWin.see{ background:rgba(8,4,5,0.42); }
+  /* ===== 載入畫面（純 CSS，無素材依賴，一開頁就瞬間顯示）===== */
+  #loadingScreen{
+    position:fixed; inset:0; z-index:9999;
+    display:flex; flex-direction:column; align-items:center; justify-content:center; gap:26px;
+    background:
+      radial-gradient(circle at 50% 42%, #2a0807 0%, #150405 52%, #050203 100%);
+    transition:opacity .55s ease;
+  }
+  #loadingScreen.done{ opacity:0; pointer-events:none; }
+  /* 旋轉能量環（雙層反向轉，呼應念力漩渦） */
+  .ldRing{ position:relative; width:118px; height:118px; }
+  .ldRing::before, .ldRing::after{
+    content:''; position:absolute; inset:0; border-radius:50%;
+    border:3px solid transparent;
+  }
+  .ldRing::before{
+    border-top-color:#ff5a1e; border-right-color:rgba(255,90,30,0.35);
+    box-shadow:0 0 18px rgba(255,80,20,0.6);
+    animation:ldspin 1.1s linear infinite;
+  }
+  .ldRing::after{
+    inset:18px; border-bottom-color:#ff2d10; border-left-color:rgba(255,45,16,0.35);
+    box-shadow:0 0 12px rgba(255,40,10,0.5);
+    animation:ldspin 1.6s linear infinite reverse;
+  }
+  /* 中心脈動核心 */
+  .ldCore{
+    position:absolute; inset:42px; border-radius:50%;
+    background:radial-gradient(circle, #ffcaa0 0%, #ff5a1e 45%, rgba(255,40,10,0) 78%);
+    animation:ldpulse 1.3s ease-in-out infinite;
+  }
+  @keyframes ldspin{ to{ transform:rotate(360deg); } }
+  @keyframes ldpulse{ 0%,100%{ transform:scale(.85); opacity:.85; } 50%{ transform:scale(1.12); opacity:1; } }
+  .ldTitle{
+    font-family:'Cinzel',serif; font-weight:900; font-size:34px; letter-spacing:4px;
+    color:#ffd24a; text-shadow:0 0 22px rgba(255,90,20,0.85), 0 2px 6px #000;
+  }
+  .ldSub{
+    font-family:'Orbitron',sans-serif; font-size:11px; letter-spacing:5px;
+    color:rgba(255,150,90,0.75); margin-top:-14px;
+  }
+  .ldBarWrap{
+    width:230px; height:7px; border-radius:7px;
+    background:rgba(0,0,0,0.55); border:1px solid rgba(255,90,30,0.35); overflow:hidden;
+  }
+  .ldBarFill{
+    height:100%; width:0%; border-radius:7px;
+    background:linear-gradient(90deg, #b83000, #ff7a1a, #ffd24a);
+    box-shadow:0 0 10px rgba(255,120,30,0.8); transition:width .25s ease;
+  }
+  .ldPct{
+    font-family:'Orbitron',sans-serif; font-size:12px; letter-spacing:2px;
+    color:rgba(255,180,120,0.85); margin-top:-12px;
+  }
+
+  /* ===== 載入畫面 v2：電競 Key Art 氛圍背景版（加 class="v2" 啟用；拿掉即回 v1 純CSS版）===== */
+  #loadingScreen.v2{
+    /* 底色先擋（圖未載入時不會白閃）→ 漩渦氛圍圖 cover → 上方輕微壓暗讓文字清楚 */
+    background:
+      linear-gradient(to bottom, rgba(5,2,3,0) 45%, rgba(5,2,3,0.55) 100%),
+      url('assets/loading_bg.jpg') center top/cover no-repeat,
+      #0a0203;
+    justify-content:flex-end;       /* 內容沉到下方 */
+    padding-bottom:16%;
+    gap:20px;
+  }
+  #loadingScreen.v2 .ldRing{ display:none; }      /* 圖裡已有漩渦，不畫 CSS 環 */
+  #loadingScreen.v2 .ldTitle{ font-size:40px; letter-spacing:5px; }
+  #loadingScreen.v2 .ldSub{ color:rgba(255,170,110,0.85); }
+
+  /* ===== 載入畫面 v3：v1 底（旋轉環+置中標題）+ v2 漩渦圖當隱約氛圍底（模糊壓暗，不搶戲）===== */
+  #loadingScreen.v3{
+    background:radial-gradient(circle at 50% 42%, #2a0807 0%, #150405 52%, #050203 100%);
+  }
+  #loadingScreen.v3::before{                       /* 模糊壓暗的漩渦背景層，墊在所有內容後面 */
+    content:''; position:absolute; inset:0; z-index:0;
+    background:url('assets/loading_bg.jpg') center top/cover no-repeat;
+    filter:blur(7px) brightness(0.5) saturate(1.05);
+    opacity:0.48;                                  /* 不要太清楚 */
+  }
+  #loadingScreen.v3 > *{ position:relative; z-index:1; }   /* 旋轉環/標題/進度條在背景之上 */
+
+  .pbar{
+    display:flex;align-items:center;justify-content:space-between;padding:9px 13px;
+    border-bottom:1px solid rgba(232,99,10,0.3);font-weight:700;font-size:14px;color:#f0c890;
+    background:rgba(14,6,8,0.9);border-radius:12px 12px 0 0;
+  }
+  .pbar .x{ font-family:'Gaegu';font-size:18px;cursor:pointer;color:#e8630a; }
+  .pbody{ overflow-y:auto;padding:4px 13px 12px; }
+  .pgroup{ padding:6px 0 2px; }
+  .pgroup .gh{ font-family:'Gaegu';font-size:17px;color:#e8630a;border-bottom:1px solid rgba(232,99,10,0.25);margin-bottom:4px; }
+  .pgroup .gh.amber{ color:#c89020; }
+  .slider{ display:flex;align-items:center;gap:9px;margin:7px 0; }
+  .slider .sl{ width:96px;font-size:12.5px;color:rgba(240,200,144,0.8); }
+  .slider input[type=range]{ flex:1;accent-color:#e8630a; }
+  .slider .sv{ width:46px;text-align:right;font-weight:700;font-size:12.5px;color:#f0c890; }
+  .pstat{ display:flex;align-items:center;justify-content:space-between;font-size:13px;padding:5px 0;color:#f0c890; }
+  .pstat b{ font-size:18px;color:#00c8d8; }
+  .ptoggle{ display:flex;align-items:center;justify-content:space-between;font-size:12.5px;padding:5px 0;color:rgba(240,200,144,0.8); }
+  .tg{ width:38px;height:20px;border:1.5px solid rgba(232,99,10,0.5);border-radius:20px;position:relative;cursor:pointer; }
+  .tg i{ position:absolute;top:1px;left:1px;width:16px;height:16px;border-radius:50%;background:rgba(232,99,10,0.5);transition:.15s; }
+  .tg.on{ background:rgba(0,200,180,0.12);border-color:#00b4d8; }
+  .tg.on i{ left:19px;background:#00b4d8; }
+  .miniBtn{
+    border:1.5px solid rgba(232,99,10,0.5);background:rgba(0,0,0,0.6);border-radius:9px;
+    padding:4px 10px;font-weight:700;font-size:12px;cursor:pointer;color:#e8630a;
+  }
+
+  /* ---- history panel ---- */
+  .scrim{ position:absolute;inset:0;background:rgba(0,0,0,0.5);z-index:40;opacity:0;pointer-events:none;transition:.2s; }
+  .histPanel{
+    position:absolute;top:0;right:0;bottom:0;width:84%;z-index:41;
+    background:rgba(8,4,5,0.97);border-left:1.5px solid rgba(232,99,10,0.35);
+    box-shadow:-6px 0 20px rgba(0,0,0,0.7);padding:18px 14px;display:flex;flex-direction:column;
+    transform:translateX(100%);transition:transform .26s ease;
+  }
+  .histPanel.open{ transform:translateX(0); }
+  .histPanel.open~.scrim,.scrim.on{ opacity:1; }
+  .histPanel h3{ font-family:'Orbitron';font-size:20px;color:#e8630a;margin:0 0 8px;display:flex;justify-content:space-between;align-items:center; }
+  .histPanel h3 span{ font-family:'Gaegu';font-size:17px;cursor:pointer;color:rgba(232,99,10,0.7); }
+  .thead,.trow{ display:grid;grid-template-columns:.7fr 1fr .8fr 1.1fr;gap:4px;font-size:13px;padding:6px 2px;border-bottom:1px solid rgba(232,99,10,0.12); }
+  .thead{ color:rgba(240,200,144,0.55);font-weight:700;border-bottom:1.5px solid rgba(232,99,10,0.3); }
+  .trowwrap{ overflow-y:auto;flex:1; }
+  .trow .win{ color:#00c8d8;font-weight:700; } .trow .loss{ color:#e85010;font-weight:700; }
+  .empty{ font-family:'Gaegu';font-size:18px;color:rgba(232,99,10,0.4);text-align:center;padding:30px 0; }
+
+  /* ---- bonus stack indicator ---- */
+  .bonusBar{
+    position:absolute;left:60px;z-index:23;height:8px;border-radius:4px;overflow:hidden;
+    background:rgba(0,0,0,0.6);border:1px solid rgba(200,144,0,0.35);
+    display:none;
+  }
+  .bonusBar .fill{ height:100%;background:linear-gradient(90deg,#e85010,#e8b040);transition:width .3s; }
+</style>
+</head>
+<body>
+<!-- 載入畫面：素材預載時顯示，全部載完淡出。
+     class="v2" = 電競氛圍背景版（assets/loading_bg.jpg）；拿掉 v2 = 第一版純CSS旋轉環 -->
+<div id="loadingScreen" class="v2">
+  <div class="ldRing"><div class="ldCore"></div></div>
+  <div class="ldTitle">BURST PLINKO</div>
+  <div class="ldSub">THE UPSIDE DOWN</div>
+  <div class="ldBarWrap"><div class="ldBarFill" id="ldBarFill"></div></div>
+  <div class="ldPct" id="ldPct">0%</div>
+</div>
+<div id="stage">
+  <div id="device">
+    <!-- 地底循環影片（最底層）：A=待機loop、B=6x命中爆發。怪物已合進影片，啟用時隱藏 monsterImg -->
+    <video id="bgVideo" muted loop playsinline preload="auto"></video>
+    <video id="bgVideoB" playsinline preload="auto"></video>
+    <!-- 怪物圖層（assets/monster.png，z-index 0 在畫布後面） -->
+    <img id="monsterImg">
+    <!-- 怪物接地紅光（畫在怪物之後＝蓋在怪物腳上，像坑底冒出的光） -->
+    <div id="monsterGlow"></div>
+    <!-- 場景壓暗層（在所有地底場景之後、角色區與畫布之前） -->
+    <div id="sceneDim"></div>
+    <!-- 落石圖層（6x命中演出；畫在土層與角色「後面」，從坑口後方掉落有縱深感） -->
+    <canvas id="rockCanvas" width="540" height="960" style="position:absolute;inset:0;z-index:0;pointer-events:none;"></canvas>
+    <!-- 前景土層（assets/ledge.png，蓋在怪物上、人物層下） -->
+    <img id="ledgeImg">
+    <canvas id="board"></canvas>
+
+    <!-- character art：優化版改用循環動畫影片（charVideo）；圖層 charBg/charImg 作為後備 -->
+    <div id="charArea">
+      <!-- 待機循環：A=無閃電(平常 loop)、B=有閃電(隨機插播，自帶雷聲)。兩支首尾同一張圖→可無縫銜接 -->
+      <video id="charVideo" muted playsinline preload="auto"></video>
+      <video id="charVideoB" playsinline preload="auto"></video>
+      <img id="charBg">
+      <img id="charImg">
+      <div id="charSlot">
+        <div class="hint">🖼 拖拉角色圖片到此處<br><small style="font-size:11px;opacity:.7">Character Art · drag &amp; drop</small></div>
+      </div>
+    </div>
+
+    <!-- 頂部跑馬燈公告（全站中獎滾動，假資料）-->
+    <div id="marquee"><div class="mqTrack" id="mqTrack"></div></div>
+
+    <!-- 大獎彈出公告（發球區位置，JP/高額大獎時彈出，假資料）-->
+    <div id="bigWin"></div>
+
+    <!-- neon stat boxes -->
+    <div class="stat-neon orange" id="balBox">
+      <span class="sk">BALANCE</span>
+      <span class="sv" id="balVal">10,000</span>
+    </div>
+    <div class="stat-neon cyan" id="betBox">
+      <span class="sk">BET</span>
+      <span class="sv" id="betVal">100</span>
+    </div>
+
+    <!-- toast -->
+    <div class="toast" id="toast"></div>
+
+    <!-- result popup (upper-left, position-adjustable) -->
+    <div id="resultPopup"></div>
+
+    <!-- bonus stack bar (K) -->
+    <div id="bonusBar">
+      <div id="bonusStackLabel">BONUS ×0</div>
+      <div id="bonusBarTrack"><div id="bonusFill"></div></div>
+    </div>
+
+    <!-- history rail -->
+    <div class="hrail">
+      <div id="hrailChips"></div>
+      <div class="more" id="hrailMore">歷史 ↺</div>
+    </div>
+
+    <!-- bonus stack bar (hidden until first bonus) -->
+    <div class="bonusBar" id="bonusBar"><div class="fill" id="bonusFill"></div></div>
+
+    <!-- gear + fab + stop + buy -->
+    <!-- 左下圓鈕：原物理參數齒輪 → 改為「回大廳」home圖示（沿用 .gear 圓形霓虹風格） -->
+    <div class="gear" id="gear" title="回大廳">
+      <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#e8630a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 11.5 12 4l9 7.5"/><path d="M5 10.5V20h5v-5h4v5h5v-9.5"/>
+      </svg>
+    </div>
+    <div class="fab" id="fab"><span id="fabIcon">▶</span></div>
+    <div class="stopBtn" id="stopBtn">■</div>
+    <div class="bonusBtn" id="buyBonus">BUY<br><small style="font-size:9px;opacity:.8">500</small></div>
+
+    <!-- drop position bar -->
+    <div class="dropbar" id="dropbar">
+      <span class="dl">◁&ensp;落球位置&ensp;▷</span>
+      <input type="range" id="dropPos" min="0" max="1" step="0.005" value="0.5">
+    </div>
+
+    <!-- bottom drawer -->
+    <div class="drawer" id="drawer">
+      <div class="grab" id="drawerGrab"></div>
+      <div class="peek" id="drawerPeek">⚙&ensp;遊戲選項設置</div>
+      <div class="body">
+        <div class="optHeader">
+          <span class="optTitle">遊戲選項設置</span>
+          <span class="optX" id="optClose">✕</span>
+        </div>
+        <div class="field">
+          <span class="lab">風險</span>
+          <div class="seg" id="riskSeg" style="flex:1.5">
+            <div data-v="low">低</div><div data-v="med" class="sel">中</div><div data-v="high">高</div>
+          </div>
+          <select id="rowsSel" style="flex:.9">
+            <option value="7" selected>7 排</option><option value="11">11 排</option><option value="13">13 排</option>
+          </select>
+        </div>
+        <div class="field">
+          <span class="lab">模式</span>
+          <div class="seg" id="modeSeg" style="flex:1">
+            <div data-v="manual" class="sel">手動</div><div data-v="auto">自動</div>
+          </div>
+        </div>
+        <div id="autoPanel" style="display:none;flex-direction:column;gap:8px;padding:8px 10px;border:1.5px solid rgba(232,99,10,0.35);border-radius:12px;background:rgba(8,4,0,0.4);">
+          <div class="field">
+            <span class="lab" style="min-width:36px">局數</span>
+            <div class="chipRow" id="autoCountChips">
+              <div class="achip sel" data-v="10">×10</div><div class="achip" data-v="20">×20</div><div class="achip" data-v="50">×50</div><div class="achip" data-v="100">×100</div><div class="achip" data-v="0">∞</div>
+            </div>
+          </div>
+          <div class="field">
+            <span class="lab" style="min-width:36px">間隔</span>
+            <div class="chipRow" id="autoIntChips">
+              <div class="achip sel" data-v="800">0.8s</div><div class="achip" data-v="1500">1.5s</div><div class="achip" data-v="2500">2.5s</div><div class="achip" data-v="4000">4s</div>
+            </div>
+          </div>
+          <div class="field" style="flex-direction:column;gap:5px;align-items:flex-start">
+            <span class="lab">停止條件</span>
+            <label style="display:flex;align-items:center;gap:7px;font-family:'Gaegu';font-size:13px;color:rgba(240,200,144,0.8);cursor:pointer"><input type="checkbox" id="autoStopJackpot" style="accent-color:#e8630a"> 中大獎即停</label>
+            <label style="display:flex;align-items:center;gap:7px;font-family:'Gaegu';font-size:13px;color:rgba(240,200,144,0.8);cursor:pointer"><input type="checkbox" id="autoStopLow" style="accent-color:#e8630a"> 餘額低於&nbsp;<input type="number" id="autoStopLowVal" value="1000" min="0" step="100" style="width:68px;background:rgba(0,0,0,0.5);border:1px solid rgba(232,99,10,0.4);border-radius:6px;color:#f0c890;font-family:'Gaegu';font-size:13px;padding:2px 6px;text-align:center">&nbsp;時停止</label>
+          </div>
+        </div>
+        <div class="field">
+          <span class="lab">球數</span>
+          <div class="seg" id="ballCountSeg" style="flex:1">
+            <div data-v="1" class="sel">×1</div><div data-v="3">×3</div><div data-v="5">×5</div>
+          </div>
+        </div>
+        <div class="field">
+          <span class="lab">下注</span>
+          <div class="stepper">
+            <div class="b" id="betMinus">–</div>
+            <div class="val"><span id="dwBet">100</span><small>虛擬分</small></div>
+            <div class="b" id="betPlus">+</div>
+          </div>
+        </div>
+        <div class="field">
+          <div class="btn-buy-full" id="optBackGame">⬅ 回遊戲畫面</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- params window -->
+    <div class="paramWin" id="paramWin">
+      <div class="pbar"><span>⚙ 物理參數</span><span style="display:flex;gap:12px"><span class="x" id="pwSee">👁</span><span class="x" id="pwCollapse">▸ 收回</span></span></div>
+      <div class="pbody">
+        <div class="pgroup">
+          <div class="gh">全域</div>
+          <div class="slider"><span class="sl">重力 gravity</span><input type="range" id="pGravity" min="0.3" max="1.8" step="0.05" value="0.55"><span class="sv" id="pGravityV"></span></div>
+        </div>
+        <div class="pgroup">
+          <div class="gh">版面 Layout</div>
+          <div class="slider"><span class="sl">發球區 Y</span><input type="range" id="pDropY" min="56" max="320" step="2" value="90"><span class="sv" id="pDropYV"></span></div>
+          <div class="slider"><span class="sl">第一排 Y</span><input type="range" id="pFirstY" min="200" max="420" step="2" value="130"><span class="sv" id="pFirstYV"></span></div>
+          <div class="slider"><span class="sl">最後排 Y</span><input type="range" id="pLastY" min="380" max="700" step="2" value="600"><span class="sv" id="pLastYV"></span></div>
+          <div class="slider"><span class="sl">得分區 Y</span><input type="range" id="pScoreY" min="500" max="850" step="2" value="760"><span class="sv" id="pScoreYV"></span></div>
+          <div class="slider"><span class="sl">分隔釘大小</span><input type="range" id="pGatePeg" min="0.04" max="0.22" step="0.01" value="0.10"><span class="sv" id="pGatePegV"></span></div>
+          <div class="slider"><span class="sl">發球BAR Y</span><input type="range" id="pBarY" min="680" max="840" step="2" value="760"><span class="sv" id="pBarYV"></span></div>
+          <div class="slider"><span class="sl">投球鈕 Y</span><input type="range" id="pFabY" min="600" max="900" step="2" value="826"><span class="sv" id="pFabYV"></span></div>
+          <div class="slider"><span class="sl">BUY鈕 X</span><input type="range" id="pBuyX" min="0" max="484" step="2" value="472"><span class="sv" id="pBuyXV"></span></div>
+          <div class="slider"><span class="sl">BUY鈕 Y</span><input type="range" id="pBuyY" min="600" max="900" step="2" value="832"><span class="sv" id="pBuyYV"></span></div>
+          <div class="slider"><span class="sl">得分彈窗 X</span><input type="range" id="pPopupX" min="0" max="628" step="2" value="75"><span class="sv" id="pPopupXV"></span></div>
+          <div class="slider"><span class="sl">得分彈窗 Y</span><input type="range" id="pPopupY" min="0" max="900" step="2" value="185"><span class="sv" id="pPopupYV"></span></div>
+          <div class="slider"><span class="sl">得分彈窗大小</span><input type="range" id="pPopupScale" min="0.5" max="2.5" step="0.05" value="1"><span class="sv" id="pPopupScaleV"></span></div>
+          <div class="slider"><span class="sl">停止鈕 X</span><input type="range" id="pStopX" min="0" max="494" step="2" value="410"><span class="sv" id="pStopXV"></span></div>
+          <div class="slider"><span class="sl">停止鈕 Y</span><input type="range" id="pStopY" min="600" max="900" step="2" value="830"><span class="sv" id="pStopYV"></span></div>
+          <div class="slider"><span class="sl">齒輪鈕 X</span><input type="range" id="pGearX" min="0" max="494" step="2" value="10"><span class="sv" id="pGearXV"></span></div>
+          <div class="slider"><span class="sl">齒輪鈕 Y</span><input type="range" id="pGearY" min="600" max="900" step="2" value="830"><span class="sv" id="pGearYV"></span></div>
+        </div>
+        <div class="pgroup">
+          <div class="gh">球 Ball</div>
+          <div class="slider"><span class="sl">彈力 restitution</span><input type="range" id="pBallRest" min="0.1" max="1" step="0.02" value="0.78"><span class="sv" id="pBallRestV"></span></div>
+          <div class="slider"><span class="sl">摩擦 friction</span><input type="range" id="pBallFric" min="0" max="0.4" step="0.01" value="0.05"><span class="sv" id="pBallFricV"></span></div>
+          <div class="slider"><span class="sl">重量 weight</span><input type="range" id="pWeight" min="0.5" max="2" step="0.05" value="0.8"><span class="sv" id="pWeightV"></span></div>
+        </div>
+        <div class="pgroup">
+          <div class="gh">平台 Peg</div>
+          <div class="slider"><span class="sl">彈力 restitution</span><input type="range" id="pPegRest" min="0.1" max="1" step="0.02" value="0.65"><span class="sv" id="pPegRestV"></span></div>
+          <div class="slider"><span class="sl">摩擦 friction</span><input type="range" id="pPegFric" min="0" max="0.4" step="0.01" value="0.08"><span class="sv" id="pPegFicV"></span></div>
+          <div class="slider"><span class="sl">彈跳衝量</span><input type="range" id="pImpulse" min="0.5" max="3.5" step="0.1" value="1.4"><span class="sv" id="pImpulseV"></span></div>
+          <div class="slider"><span class="sl">導引強度</span><input type="range" id="pGuide" min="0" max="0.45" step="0.01" value="0.38"><span class="sv" id="pGuideV"></span></div>
+        </div>
+        <div class="pgroup">
+          <div class="gh amber">莊家 / 統計</div>
+          <div class="slider"><span class="sl">RTP 目標</span><input type="range" id="pRtp" min="0.5" max="1.2" step="0.01" value="0.90"><span class="sv" id="pRtpV"></span></div>
+          <div class="slider"><span class="sl">外緣偏好</span><input type="range" id="pEdge" min="0" max="1" step="0.02" value="0.6"><span class="sv" id="pEdgeV"></span></div>
+          <div class="slider"><span class="sl">Bonus中心</span><input type="range" id="pBonusC" min="0.2" max="0.9" step="0.02" value="0.55"><span class="sv" id="pBonusCv"></span></div>
+          <div class="slider"><span class="sl">大獎上限%</span><input type="range" id="pMaxCenter" min="0.005" max="0.12" step="0.005" value="0.02"><span class="sv" id="pMaxCenterV"></span></div>
+          <div class="pstat"><span>量測 RTP（<span id="rtpN">0</span> 局）</span><b id="rtpVal">—</b></div>
+          <div class="pstat"><span>重置統計</span><span class="miniBtn" id="resetStats">歸零</span></div>
+        </div>
+        <div class="pgroup">
+          <div class="gh amber">儲存 / 重置</div>
+          <div class="pstat"><span>參數已自動儲存 ✓</span><span class="miniBtn" id="factoryReset">🔄 出廠值</span></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- history full panel -->
+    <div class="histPanel" id="histPanel">
+      <h3>歷史 <span id="histClose">✕</span></h3>
+      <div class="thead"><span>#</span><span>下注</span><span>倍率</span><span>輸贏</span></div>
+      <div class="trowwrap"><div id="histRows"></div></div>
+    </div>
+    <div class="scrim" id="scrim" onclick="document.getElementById('histPanel').classList.remove('open');this.classList.remove('on')"></div>
+  </div>
+</div>
+
+<script>
+  /* ============================================================
+     正式版v1 畫面設定（必須在 engine.js / ui.js 載入「之前」設定）
+     ============================================================ */
+
+  // 畫面基準尺寸：540x960 = 1080x1920 的一半（9:16 直式）。
+  // 用一半數值是因為物理引擎的參數是以小座標調校的；
+  // 比例完全相同，1080x1920 的素材會自動等比縮放、不會變形。
+  window.PLINKO_DEVICE_SIZE = { W: 540, H: 960 };
+
+  // 正式版專屬存檔欄位：避免舊版（430x880）存的按鈕座標套到新尺寸造成跑位
+  window.PLINKO_STORAGE_KEY = 'plinkoParamsV1';
+
+  // 版面版本號：每次調整下面的 PLINKO_LAYOUT 座標後請 +1，
+  // 瀏覽器會自動清掉舊存檔的版面座標，避免新版面被舊紀錄蓋掉
+  (function(){
+    const LAYOUT_VER = 16;
+    try {
+      const k = 'plinkoLayoutVerV1';
+      if (+localStorage.getItem(k) !== LAYOUT_VER) {
+        localStorage.removeItem(window.PLINKO_STORAGE_KEY);
+        localStorage.setItem(k, LAYOUT_VER);
+      }
+    } catch(e) {}
+  })();
+
+  // 版面座標：由 430x880 等比換算到 540x960（X 軸 ×1.256、Y 軸 ×1.091）
+  window.PLINKO_LAYOUT = {
+    // ★ 2026-06-11 企劃在遊戲內參數面板親自調整後定案的版面數值
+    firstRowY: 300,   // 第一排釘子 Y
+    lastRowY:  700,   // 最後一排釘子 Y
+    dropY:     186,   // 發球區 Y
+    scoreY:    760,   // 得分格 Y
+    fabY:      826,   // 投球鈕 Y
+    barY:      840,   // 落球位置滑桿 Y
+    popupX:    525, popupY: 200,        // 結果彈窗位置（2026-06-15 移到右上角：右緣靠右525、靠上200；W基準=540）
+    popupAlign: 'right',                // 彈窗以右緣為基準，內容變長往左延伸
+    stopBtnX:  410, stopBtnY: 840,      // 停止鈕位置（2026-06-19 修手機跑位：與得分區重疊→下移到 Play 同排）
+    gearX:     10,  gearY:    840,      // 齒輪鈕位置（同上）
+    buyX:      464, buyY:     840,      // BUY 鈕位置（與投球鈕脫鉤，獨立調整；同上）
+    gatePegSize: 0.12,                  // 分隔釘大小
+    gateJackpotRaise: 12,               // 大獎格兩側的碰點抬高（避開中央大星星遮擋）
+    dropSpread: 0,                      // 球固定從念力漩渦正中心發出（不隨機散布）
+    dropPopVy: -1.1,                    // 發球微微向上拋（像被念力擲出，再落下）
+    pegStartCount: 3,                   // 第一排釘數：3顆（第1排3 → 第7排9，底下10格）
+    // ★ 物理手感（2026-06-12 企劃調校）：衝量調低＝球沉穩不亂噴
+    pegRest: 0.66,                      // 釘子彈力
+    splitImpulse: 0.5,                  // 彈跳衝量
+    // 得分格寬度（px）：依排數自動選用，總和都是 504 = 可用寬度
+    // 中央兩格＝合併的大獎格（中間無分隔釘，是一個完整開口）
+    // 企劃 2026-06-12：大獎開口以 26 為基準（13+13），其他越外側越寬、按比例
+    binWidthOverride: {
+      10: [83.5, 77.5, 45, 33, 13, 13, 33, 45, 77.5, 83.5],
+      14: [54.6, 50.1, 42.1, 35.1, 30.1, 27, 13, 13, 27, 30.1, 35.1, 42.1, 50.1, 54.6],
+      16: [44.6, 42.1, 39.1, 34.1, 29.1, 26, 24, 13, 13, 24, 26, 29.1, 34.1, 39.1, 42.1, 44.6],
+    },
+  };
+  window.PLINKO_THEME = { dark: true };
+  // 中大獎（6x命中）的全畫面閃光：紅色 + 加法混色 50%（2026-06-12 企劃指定，取代原黃光）
+  window.PLINKO_JACKPOT_FLASH = { color: 'rgba(255,30,10,0.5)', blend: 'plus-lighter' };
+  // 中大獎震動：縮放脈衝（放大縮小、幅度小），取代左右搖晃
+  window.PLINKO_JACKPOT_SHAKE_KF = 'jackpotZoom';
+  // 移除「累積下注5000解鎖落球位置」提示（落球位置流程已整個拿掉）
+  window.PLINKO_NO_DROP_UNLOCK = true;
+  // 繼承 V3：純物理模式 — 關閉所有落點機率引導
+  window.PLINKO_V3_PURE = true;
+</script>
+<script src="tables.js"></script>
+<script src="engine.js"></script>
+<script src="ui.js"></script>
+<script src="v2-features.js"></script>
+<script>
+  // Apply dark theme after engine is created
+  engine.theme = { dark: true };
+
+  // V3 PURE PHYSICS — disable ALL probability steering
+  if (window.PLINKO_V3_PURE) {
+    engine.params.guide = 0;          // no hidden guidance toward target bin
+    engine.params.tiltNoise = 0;      // no hidden tilt
+    // Override doDrop so targetBin = null (ball gets no steering target)
+    const _origDrop = window._uiDoDrop;
+    window._uiDoDrop = function(bonus, group) {
+      if (!_origDrop) return false;
+      // Temporarily zero guide before drop
+      const savedGuide = engine.params.guide;
+      engine.params.guide = 0;
+      const result = _origDrop(bonus, group);
+      engine.params.guide = savedGuide;
+      // Clear targetX on the last queued ball so steering is fully removed
+      if (engine.balls.length > 0) {
+        const b = engine.balls[engine.balls.length - 1];
+        b.targetBin = null; b.targetX = null;
+      }
+      return result;
+    };
+    // Also patch the fab/tap drop so guide stays 0 in V3
+    document.getElementById('pGuide') && (document.getElementById('pGuide').disabled = true);
+    const guideLabel = document.querySelector('#pGuide + .sv');
+    if(guideLabel) guideLabel.textContent = '0 (V3純物理)';
+    console.log('V3: Pure physics mode — guide=0, tiltNoise=0, no targetBin steering');
+  }
+
+  // Character image drag-drop
+  (function(){
+    const slot = document.getElementById('charSlot');
+    const img  = document.getElementById('charImg');
+    function showImg(src){ img.src=src; img.style.display='block'; slot.style.display='none'; localStorage.setItem('plinkoChar',src); }
+    const saved = localStorage.getItem('plinkoChar');
+    if (saved) showImg(saved);
+    slot.addEventListener('dragover', e=>e.preventDefault());
+    slot.addEventListener('drop', e=>{
+      e.preventDefault();
+      const f=e.dataTransfer.files[0];
+      if(!f||!f.type.startsWith('image/')) return;
+      const r=new FileReader(); r.onload=ev=>showImg(ev.target.result); r.readAsDataURL(f);
+    });
+    slot.addEventListener('click', ()=>{
+      const inp=document.createElement('input'); inp.type='file'; inp.accept='image/*';
+      inp.onchange=e=>{ const f=e.target.files[0]; if(!f) return; const r=new FileReader(); r.onload=ev=>showImg(ev.target.result); r.readAsDataURL(f); };
+      inp.click();
+    });
+  })();
+
+  // Wire scrim to histPanel
+  (function(){
+    const hp=document.getElementById('histPanel'),sc=document.getElementById('scrim');
+    new MutationObserver(()=>sc.classList.toggle('on',hp.classList.contains('open'))).observe(hp,{attributes:true,attributeFilter:['class']});
+  })();
+
+  // Fix pPegFric id mismatch
+  (function(){
+    const el=document.getElementById('pPegFicV');
+    const src=document.getElementById('pPegFric');
+    if(el&&src){ src.oninput=function(){ el.textContent=parseFloat(this.value).toFixed(2); }; el.textContent=parseFloat(src.value).toFixed(2); }
+  })();
+
+  // Scale device
+  (function(){
+    const D=window.PLINKO_DEVICE;
+    function scale(){ const s=Math.min(window.innerWidth/D.W,window.innerHeight/D.H); document.getElementById('device').style.transform=`translate(-50%,-50%) scale(${s})`; }
+    window.addEventListener('resize',scale); scale();
+  })();
+</script>
+<!-- ★ 正式版專屬功能：放在最後載入，確保 engine / ui 都已就緒 -->
+<script src="v1-official.js"></script>
+</body>
+</html>
